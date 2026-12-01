@@ -316,30 +316,112 @@ def _is_https(request: Request) -> bool:
     return xfp == "https"
 
 
-# In-memory brute-force throttle for the password login (per client IP + username).
-# Connect is the one password login reachable without already holding a session, so
-# it gets a lockout after a burst of failures. Process-local (no DB) — fine for a
-# single-node console.
+# Brute-force throttle for the password login. Connect is the one password login
+# reachable without already holding a session, and its single admin account opens a
+# terminal on every host in the fleet, so an unlimited guess rate here is the whole
+# fleet.
+#
+# Thresholds mirror SLEP and the Controller: 10 failures in 15 minutes -> a 10-minute
+# lock on the USERNAME, plus a second counter on the SOURCE at 5x to catch spraying.
+#
+# The username key is the one that matters, and it is the one Connect was missing.
+# The old throttle had a single composite "<ip>:<user>" key, which inherited the
+# source's trustworthiness: rotate the source and the whole key rotates with it, so
+# every guess landed in a fresh bucket and the lockout never tripped. A per-username
+# counter cannot be dodged by any header, because the attacker has to send the
+# username they are attacking.
+_LOGIN_MAX = 10              # per-username failures in the window before a lock
+_LOGIN_SOURCE_MAX = 50       # per-source (5x): shared NAT shouldn't lock out a
+                             # neighbour's typos, only sustained spraying
+_LOGIN_WINDOW_S = 15 * 60    # failures older than this stop counting
+_LOGIN_LOCK_S = 10 * 60      # how long a tripped key stays locked
+_LOGIN_MAX_KEYS = 4096       # cap, mirroring the IdP: distinct source keys must not
+                             # grow the map without bound (the old dict had no cap,
+                             # so rotating a header also grew it one entry per guess)
+# key -> {"fails": [timestamp, ...], "until": epoch}
 _LOGIN_FAIL: dict = {}
-_LOGIN_MAX = 5              # failures before a lockout
-_LOGIN_LOCK_S = 300        # lockout duration
+
+# Is something in front of us that we can believe about the client address?
+#
+# X-Forwarded-For is only meaningful when a proxy we trust APPENDED the client to
+# it — then the rightmost hop is the client and nothing can be put to its right.
+# With nothing in front, the whole header is the client's own and reading it is
+# reading attacker input. Connect has no BFF of its own (SLEP's console server
+# overwrites the header before its backend ever sees it; Connect's backend IS the
+# listener), and a standalone Connect publishes :8700 on 0.0.0.0 by default — so the
+# previous unconditional read was attacker-controlled on exactly the deployment that
+# exposes it. SLEP's BFF comment spells out this same reasoning; what did not carry
+# across was its PRECONDITION.
+#
+# True when the SLOP gateway is genuinely in front (it appends, and in that mode the
+# local login is disabled anyway, so this only affects what the audit log records),
+# or when an operator declares their own reverse proxy.
+_TRUSTED_PROXY = (os.getenv("SYSIBLE_CONNECT_TRUSTED_PROXY", "").strip() == "1"
+                  or bool(_TRUST_GATEWAY and _SSO_SECRET))
 
 
 def _client_ip(request: Request) -> str:
-    """The real client IP for the login throttle. Behind a reverse proxy (the SLOP
-    gateway, or any front proxy in a standalone deploy) the direct peer is the proxy,
-    which APPENDS the real client to the right of X-Forwarded-For — so the LAST hop is
-    the trusted client. The first hop is client-supplied and spoofable (an attacker
-    could rotate it to dodge the throttle, or forge a victim's IP); take the rightmost.
-    No proxy → the direct peer. Mirrors the SLOP IdP/SLEP client-IP derivation."""
-    xff = (request.headers.get("x-forwarded-for") or "").split(",")[-1].strip()
-    if xff:
-        return xff
+    """The client address, for the throttle and the audit log.
+
+    The socket peer unless a trusted proxy is in front, in which case the rightmost
+    X-Forwarded-For hop — the one that proxy appended, which a client cannot put
+    anything to the right of. Never the leftmost: that is client-supplied.
+
+    Used for the audit log too, deliberately: an address a caller can choose is
+    misleading evidence, not useful evidence.
+    """
+    if _TRUSTED_PROXY:
+        xff = (request.headers.get("x-forwarded-for") or "").split(",")[-1].strip()
+        if xff:
+            return xff
     return request.client.host if request.client else "?"
 
 
+def _throttle_keys(request: Request, user: str) -> tuple[str, str]:
+    """(username key, source key).
+
+    Two keys, not one composite, because they fail in different directions: the
+    username key cannot be dodged but can be used to lock a real admin out for
+    _LOGIN_LOCK_S; the source key spares everyone behind one address from a
+    neighbour's typos but is only as trustworthy as the address. Together, a spray
+    trips the username key whatever it does to its source.
+    """
+    return ("user:" + (user or "(empty)").lower(), "src:" + _client_ip(request))
+
+
 def _throttle_key(request: Request, user: str) -> str:
-    return f"{_client_ip(request)}:{user.lower()}"
+    """Back-compat for callers/tests that want a single key: the username one, which
+    is the one with the security property."""
+    return _throttle_keys(request, user)[0]
+
+
+def _prune_login_failures(now: float) -> None:
+    """Drop expired buckets, then evict the stalest if still over the cap."""
+    for k, st in list(_LOGIN_FAIL.items()):
+        st["fails"] = [t for t in st.get("fails", []) if now - t < _LOGIN_WINDOW_S]
+        if not st["fails"] and st.get("until", 0) <= now:
+            _LOGIN_FAIL.pop(k, None)
+    excess = len(_LOGIN_FAIL) - _LOGIN_MAX_KEYS
+    if excess > 0:
+        def _last(k):
+            st = _LOGIN_FAIL[k]
+            return max([st.get("until", 0)] + st.get("fails", []))
+        for k in sorted(_LOGIN_FAIL, key=_last)[:excess]:
+            _LOGIN_FAIL.pop(k, None)
+
+
+def _login_locked_for(key: str, now: float) -> int:
+    """Seconds remaining on a lock, or 0."""
+    st = _LOGIN_FAIL.get(key)
+    return max(0, int(st["until"] - now)) if st and st.get("until", 0) > now else 0
+
+
+def _record_login_failure(key: str, limit: int, now: float) -> None:
+    st = _LOGIN_FAIL.setdefault(key, {"fails": [], "until": 0})
+    st["fails"] = [t for t in st["fails"] if now - t < _LOGIN_WINDOW_S] + [now]
+    if len(st["fails"]) >= limit:
+        st["until"] = now + _LOGIN_LOCK_S
+        st["fails"] = []
 
 
 @app.post("/api/login")
@@ -354,22 +436,29 @@ def login(request: Request, response: Response, body: dict = Body(...)):
                                    "Administration.")
     user = str(body.get("username") or "").strip()
     pw = str(body.get("password") or "")
-    key = _throttle_key(request, user)
     now = time.time()
-    st = _LOGIN_FAIL.get(key)
-    if st and st.get("until", 0) > now:
-        audit.log(user or "(unknown)", "login_throttled", detail=f"ip={_client_ip(request)}", ok=False)
-        raise HTTPException(status_code=429,
-                            detail="Too many failed attempts — try again in a few minutes.")
+    _prune_login_failures(now)
+    user_key, src_key = _throttle_keys(request, user)
+    ip = _client_ip(request)
+
+    # Either key being locked refuses the attempt. The username key is checked
+    # first because it is the one an attacker cannot route around.
+    locked = _login_locked_for(user_key, now) or _login_locked_for(src_key, now)
+    if locked:
+        audit.log(user or "(unknown)", "login_throttled", detail=f"ip={ip}", ok=False)
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many failed attempts. Try again in about "
+                   f"{max(1, locked // 60)} minute(s).")
     if not auth.verify(user, pw):
-        st = _LOGIN_FAIL.setdefault(key, {"n": 0, "until": 0})
-        st["n"] += 1
-        if st["n"] >= _LOGIN_MAX:
-            st["until"] = now + _LOGIN_LOCK_S
-            st["n"] = 0
-        audit.log(user or "(unknown)", "login_failed", detail=f"ip={_client_ip(request)}", ok=False)
+        _record_login_failure(user_key, _LOGIN_MAX, now)
+        _record_login_failure(src_key, _LOGIN_SOURCE_MAX, now)
+        audit.log(user or "(unknown)", "login_failed", detail=f"ip={ip}", ok=False)
         raise HTTPException(status_code=401, detail="Invalid username or password.")
-    _LOGIN_FAIL.pop(key, None)   # clear on success
+    # Clear BOTH on success, so a legitimate sign-in resets the admin's own history
+    # and does not leave a half-full bucket behind.
+    _LOGIN_FAIL.pop(user_key, None)
+    _LOGIN_FAIL.pop(src_key, None)
     token = auth.new_session(user)
     # Secure when served over TLS (the default) so the session cookie never rides
     # plain HTTP; omitted on a plain-HTTP dev/proxy setup so login still works there.
@@ -783,6 +872,16 @@ def api_audit(request: Request, limit: int = 100, since_id: int = 0,
 @app.get("/healthz")
 def healthz():
     return {"ok": True}
+
+
+@app.get("/version")
+def version_route():
+    """Which Connect this is, and what it is running.
+
+    BEFORE the SPA catch-all below: `@app.get("/{full_path:path}")` matches
+    everything, so a route declared after it is unreachable."""
+    from . import build_info
+    return build_info.info()
 
 
 if _DIST.is_dir():

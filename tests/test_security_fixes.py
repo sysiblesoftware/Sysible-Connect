@@ -302,18 +302,50 @@ def test_security_headers_present(client):
     assert "frame-ancestors 'none'" not in csp
 
 
-def test_throttle_key_uses_trusted_last_xff_hop():
-    # The per-IP login throttle keys on the rightmost X-Forwarded-For hop (the one a
-    # front proxy appends), so a client-injected leftmost entry can't dodge the
-    # throttle or forge a victim's IP.
-    class _Req:
-        def __init__(self, xff, peer):
-            self.headers = {"x-forwarded-for": xff} if xff else {}
-            self.client = type("C", (), {"host": peer})() if peer else None
+class _Req:
+    def __init__(self, xff, peer):
+        self.headers = {"x-forwarded-for": xff} if xff else {}
+        self.client = type("C", (), {"host": peer})() if peer else None
 
+
+def test_the_client_address_is_the_socket_peer_with_nothing_in_front():
+    """REVISED. This test used to assert the rightmost X-Forwarded-For hop
+    unconditionally, on the reasoning that a front proxy appends the real client so
+    nothing can be put to its right. That reasoning is sound — SLEP's console server
+    states it too — but it has a PRECONDITION: a proxy we trust has to have done the
+    appending. Connect has no BFF of its own, its backend IS the listener, and a
+    standalone Connect publishes :8700 on 0.0.0.0 by default. With nothing in front,
+    the whole header is the caller's own, and the throttle keyed on it.
+
+    See test_a_login_cannot_be_sprayed_through_a_header.py for the spray this
+    allowed. Default now: the socket peer, and the header is ignored.
+    """
+    assert not app_module._TRUSTED_PROXY, (
+        "the test environment should have no gateway and no declared proxy")
+    assert app_module._client_ip(_Req("1.2.3.4, 10.0.0.9", "172.16.0.1")) == "172.16.0.1"
+    assert app_module._client_ip(_Req("", "192.168.1.5")) == "192.168.1.5"
+
+
+def test_the_rightmost_hop_is_used_when_a_proxy_is_declared(monkeypatch):
+    """The original behaviour, kept for the deployment where it IS sound: an operator
+    who puts Connect behind their own reverse proxy declares it, and then the
+    rightmost hop — the one that proxy appended — is the client. Never the leftmost,
+    which is caller-supplied."""
+    monkeypatch.setattr(app_module, "_TRUSTED_PROXY", True)
     assert app_module._client_ip(_Req("1.2.3.4, 10.0.0.9", "172.16.0.1")) == "10.0.0.9"
     assert app_module._client_ip(_Req("", "192.168.1.5")) == "192.168.1.5"
-    assert app_module._throttle_key(_Req("1.2.3.4, 10.0.0.9", "172.16.0.1"), "Admin") == "10.0.0.9:admin"
+
+
+def test_the_throttle_keys_on_the_username_not_a_composite():
+    """The single composite "<ip>:<user>" key inherited the source's
+    trustworthiness: rotate the source and the whole key rotated with it. The
+    username key cannot be dodged, because the attacker has to send the username
+    they are attacking."""
+    user_key, src_key = app_module._throttle_keys(_Req("1.2.3.4", "172.16.0.1"), "Admin")
+    assert user_key == "user:admin", user_key
+    assert "172.16.0.1" not in user_key, (
+        "the username key still carries the source, so it rotates with it")
+    assert src_key == "src:172.16.0.1", src_key
 
 
 def test_oversized_body_rejected_413(client):
