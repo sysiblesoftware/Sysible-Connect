@@ -22,12 +22,20 @@ from pathlib import Path
 
 from fastapi import File, Form, UploadFile
 
-from . import audit, auth, controller, files, fleet, hosts, sudo_vault, terminals
+from . import applog, audit, auth, controller, files, fleet, hosts, sudo_vault, terminals
 
 # Server-side trail for websocket refusals. A close before accept() is invisible
 # in the app's own audit log (that is written after accept), so without this a
 # refused terminal leaves no record anywhere on the server either.
 _log = logging.getLogger("sysible.connect")
+
+# Keep the last few thousand log lines in memory so the console can show them.
+# Connect writes to stdout, which in a container means `docker logs` — fine if
+# you have a shell on the box, useless from the browser, and the complaint was
+# exactly that: "there are no live logs that I have in the other apps". Must run
+# at import, before uvicorn configures its own handlers, or the ring is attached
+# to loggers that have already been replaced.
+applog.install("sysible.connect")
 
 # A WebSocket close reason is capped at 123 BYTES by RFC 6455. Go over and the
 # frame is invalid — the browser reports a bare code with no reason, which is the
@@ -59,6 +67,20 @@ _DIST = Path(os.environ.get("SYSIBLE_CONNECT_DIST")
 
 app = FastAPI(title="Sysible Connect")
 auth.ensure_admin()
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    """One line, so the live log is never blank with nothing to explain it.
+
+    An in-memory ring starts empty on every restart. Without this, an operator
+    who opens the log a minute after a restart sees nothing and cannot tell
+    "quiet" from "broken" — which is the ambiguity the ring was added to remove,
+    not to reproduce."""
+    from . import build_info
+    info = build_info.info()
+    _log.info("Sysible Connect started \u2014 build %s, keeping the last %d log lines",
+              info.get("version") or "unknown", applog.MAX_LINES)
 
 
 # Bound request bodies so an unbounded upload can't exhaust memory: the file-upload
@@ -163,6 +185,29 @@ _SSO_SECRET = os.getenv("SYSIBLE_SSO_SHARED_SECRET", "")
 # and anything else (empty/unknown) fails closed. Standalone Connect has NO role
 # source, so this floor is only ever consulted when a gateway identity is present.
 _PRIVILEGED_ROLES = {"superuser", "operator"}
+
+# TERMINAL IDLE TIMEOUT.
+#
+# A terminal here is a root shell on this host, and the identity behind it is
+# checked exactly ONCE, on the upgrade. Nothing re-checked it afterwards, and
+# nothing ever closed the session: an abandoned tab held a root PTY open for the
+# life of the container, and a shell opened before an operator was deprovisioned
+# -- or before they signed out of SLOP -- kept working indefinitely.
+#
+# "Idle" deliberately means NO TRAFFIC IN EITHER DIRECTION. A long build the
+# operator is watching produces output without any input, and closing that would
+# be a bug dressed as hardening. Only a session where nothing has happened at
+# all is reaped.
+#
+# 30 minutes by default; 0 disables it for an operator who wants the old
+# behaviour.
+try:
+    _TERMINAL_IDLE_SECONDS = int(
+        os.getenv("SYSIBLE_CONNECT_TERMINAL_IDLE_SECONDS", "1800") or 0)
+except ValueError:
+    _TERMINAL_IDLE_SECONDS = 1800
+if _TERMINAL_IDLE_SECONDS < 0:
+    _TERMINAL_IDLE_SECONDS = 0
 
 # Origin check for the terminal websocket (defeats cross-site WebSocket hijacking:
 # a browser cannot forge Origin, so refusing a foreign one stops another site from
@@ -668,13 +713,51 @@ def controller_disconnect(user: str = Depends(require_operator)):
     return {"connected": False}
 
 
+def _sync_summary(out: dict) -> str:
+    """The counts controller.sync() reports, as one line for the log.
+
+    Built from the reply rather than restated by hand so the log and the console
+    cannot disagree about what a sync did. The Controller's base URL is in the
+    reply too and is deliberately left out: it is already on screen in the
+    Controller section, and repeating an address on every sync only makes the
+    log harder to read."""
+    out = out or {}
+    return (f"{out.get('imported', 0)} imported, {out.get('skipped', 0)} skipped, "
+            f"{out.get('removed', 0)} removed "
+            f"({out.get('agents', 0)} agents: {out.get('online', 0)} online / "
+            f"{out.get('offline', 0)} offline, {out.get('ssh_hosts', 0)} ssh)")
+
+
 @app.post("/api/controller/sync")
 def controller_sync(request: Request, user: str = Depends(require_operator)):
     controller.note_gateway_host(_req_host(request))   # ensure the derived URL is known
+    _log.info("controller sync requested by %s", user)
     try:
-        return controller.sync()
+        out = controller.sync()
+        # The SUCCESS is logged too, not just the failure: a log that only ever
+        # records what went wrong cannot answer "did the sync run at all", which
+        # is the first question when the host list looks stale.
+        _log.info("controller sync done \u2014 %s", _sync_summary(out))
+        return out
     except controller.ControllerError as e:
+        _log.warning("controller sync refused: %s", e)
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:  # noqa: BLE001 - see below
+        # ANYTHING ELSE used to leave as an unhandled 500 with no body, and the
+        # console then had nothing to show: FastAPI sends no `detail` for an
+        # unhandled error, and res.statusText is the EMPTY STRING over HTTP/2, so
+        # the browser's Error carried no message at all. The sidebar fell back to
+        # "The Controller sync failed." -- which is what the reporter was looking
+        # at after three rounds of this, and it named neither the fault nor a next
+        # step.
+        #
+        # A sync is an operator action behind require_operator, and the operator
+        # is the person who has to fix whatever broke, so say what it was.
+        _log.exception("controller sync failed")
+        raise HTTPException(
+            status_code=500,
+            detail=f"The Controller sync failed inside Connect: "
+                   f"{type(e).__name__}: {e}")
 
 
 # ---------------------------------------------------------------- fleet actions
@@ -687,6 +770,7 @@ def fleet_run(request: Request, body: dict = Body(...),
     names = body.get("hosts")
     if not names:
         names = [h["name"] for h in hosts.list_hosts()]
+    _log.info("fleet run by %s across %d host(s)", user, len(list(names)))
     try:
         results = fleet.run(command, list(names),
                             identity=acting_identity(request.headers))
@@ -806,8 +890,35 @@ async def terminal_ws(ws: WebSocket):
         await ws.close()
         return
 
+    # SAY WHICH SHELL THIS IS, before the first prompt.
+    #
+    # LocalSession.banner() exists precisely because a host shell and a container
+    # shell are indistinguishable once you are sitting in one -- that ambiguity is
+    # the whole of test_the_local_shell_is_the_host.py. Nothing had ever called
+    # it: the function was written, tested by `assert "def banner" in TERMINALS`
+    # (which passes with it unreachable), and dead. So the degraded fallback was
+    # silent after all, which is the exact bug the banner was added to end.
+    #
+    # Only LocalSession has one; an SSH or Controller-proxied session lands on a
+    # host whose identity was never in doubt.
+    intro = b""
+    try:
+        if hasattr(sess, "banner"):
+            intro = sess.banner() or b""
+    except Exception:  # noqa: BLE001 - a missing banner must not cost a shell
+        intro = b""
+    if intro:
+        await ws.send_json({"t": "o", "d": intro.decode("utf-8", "replace")})
+
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue()
+
+    # Last traffic in EITHER direction, for the idle watchdog below.
+    last_activity = time.monotonic()
+
+    def touch():
+        nonlocal last_activity
+        last_activity = time.monotonic()
 
     def reader():
         while True:
@@ -824,17 +935,59 @@ async def terminal_ws(ws: WebSocket):
             if data is None:
                 await ws.send_json({"t": "exit"})
                 return
+            touch()          # output counts: a watched build is not idle
             await ws.send_json({"t": "o", "d": data.decode("utf-8", "replace")})
 
+    async def idle_watchdog():
+        """Close a session where nothing has happened in either direction."""
+        if _TERMINAL_IDLE_SECONDS <= 0:
+            return
+        tick = min(30.0, max(1.0, _TERMINAL_IDLE_SECONDS / 4.0))
+        while True:
+            await asyncio.sleep(tick)
+            if time.monotonic() - last_activity < _TERMINAL_IDLE_SECONDS:
+                continue
+            mins = _TERMINAL_IDLE_SECONDS // 60
+            audit.log(who, "terminal_idle_timeout",
+                      ws.query_params.get("host", "") or kind,
+                      f"idle {_TERMINAL_IDLE_SECONDS}s")
+            try:
+                await ws.send_json(
+                    {"t": "error",
+                     "d": f"Session closed after {mins} minute(s) idle. "
+                          "Open a new terminal to continue."})
+            except Exception:  # noqa: BLE001 - already gone
+                pass
+            # Closing makes the receive below raise, so the `finally` runs and
+            # the shell is torn down with the session rather than left behind.
+            try:
+                await ws.close(code=4408, reason="idle timeout")
+            except Exception:  # noqa: BLE001
+                pass
+            return
+
     out_task = asyncio.create_task(pump_out())
+    idle_task = asyncio.create_task(idle_watchdog())
     try:
         while True:
-            msg = await ws.receive_json()
+            try:
+                msg = await ws.receive_json()
+            except (ValueError, UnicodeDecodeError):
+                # A frame that is not JSON. The client can send one by accident
+                # or on purpose; either way a junk frame must not tear down a
+                # working root shell. Not counted as activity.
+                continue
+            if not isinstance(msg, dict):
+                continue
+            touch()
             mt = msg.get("t")
             if mt == "i":
                 sess.write(str(msg.get("d", "")).encode())
             elif mt == "r":
-                sess.resize(int(msg.get("cols", 80)), int(msg.get("rows", 24)))
+                try:
+                    sess.resize(int(msg.get("cols", 80)), int(msg.get("rows", 24)))
+                except (TypeError, ValueError):
+                    pass          # a bad geometry is not worth a dead terminal
             elif mt == "sudo":
                 # "Send sudo password". The browser sends only this signal; the
                 # password is read from the vault HERE and written straight into
@@ -856,6 +1009,7 @@ async def terminal_ws(ws: WebSocket):
     finally:
         sess.close()
         out_task.cancel()
+        idle_task.cancel()
 
 
 # --------------------------------------------------------------------- SPA
@@ -867,6 +1021,23 @@ def api_audit(request: Request, limit: int = 100, since_id: int = 0,
     and the trail carries no secrets. Same {entries:[...]} shape as SLEP and
     Flashback so Sysible Visualizer aggregates every app with one client."""
     return {"entries": audit.list_entries(limit, since_id)}
+
+
+@app.get("/api/logs")
+def api_logs(request: Request, lines: int = 100,
+             user: str = Depends(current_user)) -> dict:
+    """What this service has been doing, newest LAST.
+
+    Same reasoning as the audit trail above, and the same audience: any
+    signed-in identity, read-only auditors included. The two answer different
+    questions, which is why both exist — the audit trail says who did what to
+    which host, this says what the service itself did about it, including the
+    websocket refusals that happen before accept() and so never reach the audit
+    trail at all. The ring redacts this process's own secrets before a line is
+    kept, so nothing served here is a credential.
+    """
+    lines = max(1, min(int(lines), 5000))
+    return {"log": applog.tail(lines), **applog.stats()}
 
 
 @app.get("/healthz")

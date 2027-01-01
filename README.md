@@ -4,6 +4,8 @@ The fleet **terminal workspace** for the Sysible suite: a self-contained web app
 that gives you browser terminals, an SSH-host inventory, file transfer, and
 fleet actions across every host — on its own or wired to a Sysible Controller.
 
+> **Something not working?** [Troubleshooting](docs/TROUBLESHOOTING.md).
+
 ## What it does
 
 - **Browser terminals** (xterm.js → websocket → PTY) to a local shell, a

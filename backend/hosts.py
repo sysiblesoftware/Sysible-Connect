@@ -20,9 +20,9 @@ _LOCK = threading.RLock()
 # A host address must be a plain hostname / IPv4 / [IPv6]; a user a plain login name.
 # These values reach an ssh command line, so anything else (spaces, an option-looking
 # leading '-', shell metacharacters) is rejected.
-_SAFE_HOST = re.compile(r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)$")
-_SAFE_USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
-_SAFE_NAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9 ._-]*[A-Za-z0-9])?$")
+_SAFE_HOST = re.compile(r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\Z")
+_SAFE_USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*\Z")
+_SAFE_NAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9 ._-]*[A-Za-z0-9])?\Z")
 
 
 def valid_name(v: str) -> bool:

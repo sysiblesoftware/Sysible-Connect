@@ -3,7 +3,7 @@ import { api, apiUrl, BASE } from './api.js'
 import Terminal from './Terminal.jsx'
 import Logo from './Logo.jsx'
 import { IconSplitRight, IconSplitDown, IconPopout, IconClose, IconSave, IconSun, IconMoon } from './icons.jsx'
-import { getTheme, toggleTheme } from './theme.js'
+import { getTheme, toggleTheme, onThemeChange } from './theme.js'
 import { leaf, splitLeaf, closeLeaf, setRatio, firstLeafId, layout, dropTarget } from './layout.js'
 
 // Sidebar host list. A three-host fleet fits on screen; a three-hundred-host one
@@ -13,6 +13,22 @@ import { leaf, splitLeaf, closeLeaf, setRatio, firstLeafId, layout, dropTarget }
 const CLOSED_ENVS_KEY = 'sysible-connect-closed-envs'
 const FILTER_HOSTS_FROM = 8
 const AUTO_COLLAPSE_HOSTS = 25
+// How often Connect re-mirrors the Controller's fleet while the page is open.
+// Reported as "I shouldn't have sync the hosts on connect with the controller it
+// should automatically do it": enrolling a host on the Controller has to make it
+// appear HERE, without a button and without a reload. A minute is well inside
+// the time it takes to enrol a host and go looking for it, and it is two cheap
+// reads of a Controller that is usually on the same machine.
+const FLEET_REFRESH_MS = 60000
+// How long one sync may hold the in-flight guard below before a later tick is
+// allowed past it. api() puts no deadline on a fetch, so a Controller that
+// accepts the connection and then never answers leaves the promise pending --
+// .finally() never runs, and the guard would block every refresh for as long as
+// the browser keeps that socket open. A Controller failing TLS and hanging is
+// exactly the state this refresh exists for, so the guard must not be able to
+// outlive it. Longer than one interval: a real sync of a large fleet is allowed
+// to take more than a tick before it is treated as wedged.
+const FLEET_STUCK_MS = 90000
 
 let _ws = 0
 const newWorkspace = (spec) => {
@@ -73,6 +89,9 @@ export default function Workspace({ me, onLogout }) {
   const [fleet, setFleet] = useState(null)    // {label, loading} | {label, results}
   const [filesFor, setFilesFor] = useState(null)   // host name whose Files modal is open
   const [theme, setTheme] = useState(getTheme())
+  // Another console changed it: the colours have already flipped, so this is
+  // only here to stop the icon claiming otherwise.
+  useEffect(() => onThemeChange(setTheme), [])
   const [sudoOpen, setSudoOpen] = useState(false)
   const [sudoSet, setSudoSet] = useState(false)   // whether a sudo password is stored
   useEffect(() => {
@@ -94,27 +113,119 @@ export default function Workspace({ me, onLogout }) {
     if (hosts.length > AUTO_COLLAPSE_HOSTS && envs.size > 1) setClosedEnvs(envs)
   }, [hosts])
   const loadCtrl = () => api('controller').then(setCtrl).catch(() => {})
+  const [syncNote, setSyncNote] = useState('')
+  // ONE definition of "mirror the Controller now", shared by the first load, the
+  // timer below and the Sync button. That sentence used to be a comment and not
+  // a fact: the button called a second implementation of its own, so the two
+  // knew nothing about each other.
+  //
+  // A sync is a WRITE. It makes the Controller fetch its entire fleet over HTTPS
+  // and import it. Two at once is not untidiness:
+  //
+  //   * the timer had no guard against ITSELF, so against a slow Controller a
+  //     second sync started before the first returned, then a third -- and the
+  //     pile-up makes the Controller it is waiting on slower still. A Controller
+  //     failing TLS and timing out is exactly when this fires.
+  //   * responses could land out of order, so a stale failure overwrote a fresh
+  //     success and the sidebar read "The Controller sync failed." after one
+  //     that had just worked.
+  //
+  // So: one in flight at a time whichever path asked, and a response that has
+  // been superseded updates nothing.
+  const fleetInFlight = useRef(false)
+  const fleetStarted = useRef(0)
+  const fleetSeq = useRef(0)
+  const refreshFleet = () => {
+    if (fleetInFlight.current && Date.now() - fleetStarted.current < FLEET_STUCK_MS) {
+      return Promise.resolve({ skipped: true })
+    }
+    fleetInFlight.current = true
+    fleetStarted.current = Date.now()
+    const seq = ++fleetSeq.current
+    return api('controller/sync', { method: 'POST' })
+      .then((d) => {
+        if (seq === fleetSeq.current) { setSyncNote(((d && d.notes) || []).join(' ')); loadHosts() }
+        return { data: d }
+      })
+      // Quiet, but never silent: an alert on a timer would be intolerable, and
+      // saying nothing is what left "connect still isn't showing the hosts"
+      // unanswerable for two rounds. Returned rather than rethrown -- the timer
+      // calls this with no catch, and an unhandled rejection every 60 seconds is
+      // its own bug.
+      .catch((e) => {
+        if (seq === fleetSeq.current) setSyncNote(e.message || 'The Controller sync failed.')
+        return { error: e }
+      })
+      // Only the NEWEST request releases the guard. A wedged one that settles
+      // late must not clear the flag for the request that replaced it, or the
+      // pile-up this guard exists to stop comes back two at a time.
+      .finally(() => { if (seq === fleetSeq.current) fleetInFlight.current = false })
+  }
   useEffect(() => {
     loadHosts()
-    // Load the Controller status; when we're auto-attached to the local Controller over
-    // SSO (no manual login), pull its fleet once, quietly — so hosts appear on their own,
+    // Pull the Controller's fleet once, quietly, so hosts appear on their own --
     // like when Connect was part of the Controller.
+    //
+    // THIS USED TO READ `s.connected && s.sso`, and the && s.sso was the bug.
+    // Only an SSO auto-attach ever refreshed itself; a Controller attached by
+    // hand (username/password, which is what sets run_as) imported its fleet
+    // ONCE, at connect time, and never again. Enrol a host afterwards -- the
+    // normal order -- and Connect showed "No hosts yet." beside a Controller
+    // reporting five agents, for ever. Reported twice, the second time as
+    // "connect still isn't showing the hosts".
+    //
+    // A Controller-sourced host is a MIRROR of the Controller's fleet, not a
+    // list anyone curates here, so keeping it in step is the whole job. The
+    // attach mode decides how the call is authenticated; it has nothing to say
+    // about whether the fleet should be current.
     api('controller').then((s) => {
       setCtrl(s)
-      if (s && s.connected && s.sso) api('controller/sync', { method: 'POST' }).then(() => loadHosts()).catch(() => {})
+      if (!(s && s.connected)) return
+      refreshFleet()
     }).catch(() => {})
   }, [])
+
+  // ...and keep it current while the page stays open. The first load alone still
+  // leaves a fleet that goes stale the moment a host is enrolled, which is the
+  // same complaint one reload later.
+  useEffect(() => {
+    if (!ctrl.connected) return undefined
+    const tick = () => {
+      // Nothing to mirror into a tab nobody is looking at, and a Controller
+      // should not be polled by every forgotten window.
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      refreshFleet()
+    }
+    const timer = setInterval(tick, FLEET_REFRESH_MS)
+    return () => clearInterval(timer)
+  }, [ctrl.connected])
 
   const connectController = async (form) => {
     try { const s = await api('controller', { method: 'POST', json: form }); setCtrl(s); setCtrlForm(false); syncController() }
     catch (e) { alert(e.message) }
   }
+  // The ⟳ button. Goes through refreshFleet so it cannot race the timer, and
+  // adds what only a deliberate press should get: a dialog with the result.
   const syncController = async () => {
     setSyncing(true)
-    try { const d = await api('controller/sync', { method: 'POST' }); loadHosts()
-      alert(`Synced ${d.imported} host(s) from the Controller (${d.agents} agent, ${d.ssh_hosts} SSH`
-        + (d.offline ? ` · ${d.online} online, ${d.offline} offline).` : ').')) }
-    catch (e) { alert(e.message) } finally { setSyncing(false) }
+    try {
+      const r = await refreshFleet()
+      // The timer was already mid-sync. Say so rather than appearing to do
+      // nothing -- the note in the sidebar is about to update either way.
+      if (r.skipped) { alert('A sync is already running. Its result will appear in a moment.'); return }
+      if (r.error) { alert(r.error.message); return }
+      const d = r.data || {}
+      // A sync that imports nothing used to say so as cheerfully as one that
+      // imported everything -- "Synced 0 host(s) (0 agent, 0 SSH)" was the only
+      // answer to "connect still isn't showing the hosts". Lead with the count,
+      // and carry whatever the backend learned about why.
+      const notes = (d.notes || []).join('\n\n')
+      alert((d.imported
+          ? `Synced ${d.imported} host(s) from the Controller (${d.agents} agent, ${d.ssh_hosts} SSH`
+            + (d.offline ? ` · ${d.online} online, ${d.offline} offline).` : ').')
+          : 'No hosts were imported from the Controller.')
+        + (notes ? `\n\n${notes}` : ''))
+    } finally { setSyncing(false) }
   }
   const disconnectController = async () => {
     if (!confirm('Disconnect the Controller? Synced hosts stay in your list but can no longer proxy terminals.')) return
@@ -347,7 +458,27 @@ export default function Workspace({ me, onLogout }) {
             <button className="side-add" title="Add host" onClick={() => setAdding(true)}>＋</button>
           </span>
         </div>
-        {hosts.length === 0 && <div className="side-empty">No hosts yet.</div>}
+        {/* "No hosts yet." on its own was a dead end. The Controller's fleet is
+            imported ONCE, when the Controller is connected, and never again -- so
+            anyone who enrols hosts after connecting (which is the normal order)
+            sits here with a green Controller, five reporting agents on the other
+            screen, and nothing. Reported exactly that way. The sync button exists,
+            but it is up in the CONTROLLER section under a glyph that reads as
+            "refresh the connection", while the two buttons in THIS section ping
+            and add. So the empty state now says why it is empty and offers the
+            one action that fills it. */}
+        {syncNote && <div className="side-empty side-sync-note">{syncNote}</div>}
+        {hosts.length === 0 && (ctrl.connected
+          ? <div className="side-empty">
+              The Controller's hosts are not imported automatically.
+              <button className="side-empty-do" disabled={syncing} onClick={syncController}>
+                {syncing ? 'Syncing…' : 'Sync hosts from the Controller'}
+              </button>
+            </div>
+          : <div className="side-empty">
+              No hosts yet. Connect a Controller above to import its fleet, or add
+              one by hand with ＋.
+            </div>)}
         {hosts.length > FILTER_HOSTS_FROM && (
           <input className="side-filter" type="search" value={hostFilter}
             placeholder="Filter hosts or environments…"
@@ -695,6 +826,17 @@ function SudoModal({ isSet, onSet, onClose }) {
             in a terminal, which types it into that session at a sudo prompt. It is
             never sent back to this page, and it expires on its own.
           </p>
+          {/* THE PASSWORD, NOT THE NAME OF ONE. Reported as "the password is
+              calling the secret. It's not working in connect", with three rounds
+              of "Sorry, try again" in the terminal. SLEP resolves secrets.NAME
+              when it runs a playbook; Connect holds a literal and types it at a
+              sudo prompt, so a reference entered here used to be typed verbatim.
+              The server refuses it now -- this says so before the typing. */}
+          <p className="muted" style={{ marginTop: -4, fontSize: 12.5, lineHeight: 1.5 }}>
+            The password itself, not a <code>secrets.NAME</code> reference. That
+            spelling works in SLEP playbooks, which read the Secrets store;
+            Connect cannot and would type it at the prompt as text.
+          </p>
           <div style={{ marginBottom: 8 }}>
             {isSet
               ? <span className="ok-text">✓ A sudo password is stored{expires
@@ -705,6 +847,11 @@ function SudoModal({ isSet, onSet, onClose }) {
             placeholder={isSet ? 'Enter a new one to replace it' : 'your sudo password'}
             onChange={(e) => setPw(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter' && pw) save() }} />
+          {/^(secrets|vault)\./i.test(pw.trim()) && (
+            <div className="login-err" style={{ marginTop: 6 }}>
+              That is the name of a secret, not a password — Connect cannot look it up.
+            </div>
+          )}
           {err && <div className="login-err">{err}</div>}
           {msg && <div className="ok-text" style={{ marginTop: 8 }}>{msg}</div>}
           <div style={{ display: 'flex', gap: 6, marginTop: 10 }}>

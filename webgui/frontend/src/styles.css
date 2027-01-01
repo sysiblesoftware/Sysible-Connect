@@ -120,6 +120,16 @@ a, .link { color: var(--accent2); }
   background: transparent; border: 0; color: var(--muted); cursor: pointer; font-size: 13px;
 }
 .side-empty { color: var(--faint); font-size: 12px; }
+/* The action an empty sidebar section needs, inside the section that is empty --
+   full width so it reads as the answer rather than as decoration. */
+.side-sync-note { color: var(--warn,#e0a83b); }
+.side-empty-do {
+  display: block; width: 100%; margin-top: 6px; padding: 5px 8px;
+  font: inherit; font-size: 12px; cursor: pointer; border-radius: 6px;
+  color: var(--text); background: var(--panel2); border: 1px solid var(--line);
+}
+.side-empty-do:hover:not(:disabled) { border-color: var(--line-strong); }
+.side-empty-do:disabled { opacity: .6; cursor: default; }
 .side-host { display: flex; align-items: center; gap: 4px; }
 .side-host-open {
   flex: 1; text-align: left; background: transparent; border: 0; color: var(--text);

@@ -5,4 +5,8 @@ paramiko==5.0.0
 python-multipart==0.0.32
 websockets==15.0.1
 requests==2.32.5
-cryptography>=42
+# 49.0.0 carries PYSEC-2026-3552 (Bleichenbacher oracle in pkcs7_decrypt_*;
+# fixed in 50.0.0). This was the one floating line in a file that pins
+# everything else -- and the one package the Controller pins BECAUSE of a
+# CVE. Connect does the TLS pinning and holds the Controller API key.
+cryptography==50.0.2

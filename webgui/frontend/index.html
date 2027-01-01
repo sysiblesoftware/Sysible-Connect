@@ -6,6 +6,16 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="theme-color" content="#0d1117" />
     <title>Sysible Connect</title>
+    <!-- A one-time carry-forward of Connect's OWN key. Connect kept its
+         theme under "sysible-connect-theme" -- a fourth key, and not one of
+         the three the shared script below migrates -- so choosing dark here
+         left the portal, the Controller and SLEP exactly as they were.
+         Runs BEFORE the shared script so an existing choice is already in
+         the shared key when it reads, and the page does not paint twice. -->
+    <script>try{var L='sysible-connect-theme',K='sysible-theme',v=localStorage.getItem(L),c=localStorage.getItem(K);if((v==='light'||v==='dark')&&c!=='light'&&c!=='dark'){localStorage.setItem(K,v)}}catch(e){}</script>
+    <!-- THE THEME, BEFORE FIRST PAINT. Byte-identical to the script every
+         other Sysible console embeds; a test fails when a copy drifts. -->
+    <script>(function(){var K='sysible-theme',O=['sysible_theme','slop-theme','slep_theme'],r=document.documentElement;function g(){try{var t=localStorage.getItem(K);if(t!=='light'&&t!=='dark'){for(var i=0;i<O.length;i++){var v=localStorage.getItem(O[i]);if(v==='light'||v==='dark'){t=v;try{localStorage.setItem(K,t)}catch(e){}break}}}if(t!=='light'&&t!=='dark')t=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';return t}catch(e){return'dark'}}function a(t){r.setAttribute('data-theme',t)}a(g());try{window.addEventListener('storage',function(e){if(e.key===K&&(e.newValue==='light'||e.newValue==='dark'))a(e.newValue)})}catch(e){}window.sysibleTheme={get:g,apply:a,set:function(t){a(t);try{localStorage.setItem(K,t)}catch(e){}}}})();</script>
   </head>
   <body>
     <div id="root"></div>

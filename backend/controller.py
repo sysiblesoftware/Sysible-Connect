@@ -35,6 +35,8 @@ from . import secret
 
 _CFG = DATA_DIR / "controller.json"
 _CA = DATA_DIR / "controller_ca.pem"
+# The Controller publishes the anchor clients should pin (trust.crt).
+_TRUST_BUNDLE_PATH = "/controller-config/tls/trust-bundle"
 
 # ---------------------------------------------------- SLOP SSO auto-attach
 # In the SLOP stack every app runs behind the gateway on one host, and the gateway
@@ -359,15 +361,11 @@ def connect_with_credentials(base_url: str, username: str, password: str, totp_c
     payload = {"username": username, "password": password}
     if totp_code:
         payload["totp_code"] = totp_code
-    cert = ""
-    try:
-        resp = _do_request("POST", base + "/auth/api-key", json_body=payload, verify=True, timeout=20)
-    except requests.exceptions.SSLError:
-        cert = _fetch_server_cert(base)
-        resp = _do_request("POST", base + "/auth/api-key", json_body=payload,
-                          verify=_ca_path(cert), timeout=20)
-    except requests.exceptions.RequestException as e:
-        raise ControllerError(f"could not reach the Controller at {base}: {e}")
+    resp, cert = _with_tofu(
+        base,
+        lambda verify: _do_request("POST", base + "/auth/api-key", json_body=payload,
+                                   verify=(True if verify is None else verify),
+                                   timeout=20))
     if resp.status_code == 404:
         raise ControllerError("This Controller doesn't support username/password connect (older "
                               "build) — use its backend API key instead.")
@@ -504,6 +502,253 @@ def _fetch_server_cert(base_url: str) -> str:
         raise ControllerError(f"could not fetch the Controller's certificate: {e}")
 
 
+# --------------------------------------------------- telling TLS failures apart
+# X509_V_ERR_HOSTNAME_MISMATCH and X509_V_ERR_IP_ADDRESS_MISMATCH. Both numbers
+# are here because the Controller is reached by NAME in the integrated stack
+# (https://controller:9000, the compose alias) and by IP from install.sh
+# (https://<host>:9000) -- so either can be the one that fires, and checking only
+# 62 would miss every IP-addressed install. Confirmed against real handshakes in
+# tests/test_connect_says_why_the_controller_is_unreachable.py rather than from
+# memory: a wrong-name cert reports 64 with "IP address mismatch, certificate is
+# not valid for '127.0.0.1'".
+_NAME_MISMATCH_CODES = (62, 64)
+
+
+def _tls_verify_error(exc):
+    """The ssl.SSLCertVerificationError inside a requests SSLError, if any.
+
+    requests wraps urllib3 wraps ssl, so the structured reason -- the only
+    reliable way to tell a NAME mismatch from an untrusted certificate -- is two
+    or three levels down, and string-matching the top-level message alone would
+    be guessing at a format nobody promised.
+    """
+    seen, cur = set(), exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLCertVerificationError):
+            return cur
+        nxt = getattr(cur, "reason", None)          # urllib3's MaxRetryError
+        if not isinstance(nxt, BaseException):
+            nxt = cur.__cause__ or cur.__context__
+        if nxt is None:
+            for a in getattr(cur, "args", ()):
+                if isinstance(a, BaseException):
+                    nxt = a
+                    break
+        cur = nxt
+    return None
+
+
+def _name_mismatch(exc):
+    """The operator-facing reason when TLS failed because the NAME did not match,
+    else None. Distinguished from an untrusted certificate because the two need
+    opposite responses: an untrusted cert is what re-pinning is FOR, and a name
+    mismatch is something re-pinning cannot touch -- requests checks the hostname
+    against the certificate whatever CA bundle it is handed."""
+    v = _tls_verify_error(exc)
+    if v is not None and getattr(v, "verify_code", None) in _NAME_MISMATCH_CODES:
+        return str(getattr(v, "verify_message", "") or "the name did not match")
+    low = str(exc).lower()
+    if "not valid for" in low or "doesn't match" in low or "mismatch, certificate" in low:
+        return "the name did not match"
+    return None
+
+
+def _signed_by(bundle_pem: bytes, leaf_pem: str):
+    """The certificate in `bundle_pem` that actually SIGNED the leaf, or None.
+
+    The signature, not the issuer name. The name only says who CLAIMS to have
+    signed it, and this bundle arrives over a connection nothing has verified
+    yet -- so a name check would pin whatever a man in the middle sent along
+    with the certificate it sent."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives.asymmetric import padding
+    try:
+        leaf = x509.load_pem_x509_certificate(leaf_pem.encode())
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        bundle = x509.load_pem_x509_certificates(bundle_pem)
+    except Exception:  # noqa: BLE001 -- not PEM, truncated, or not certificates
+        return None
+    for cand in bundle:
+        if cand.subject != leaf.issuer:
+            continue
+        try:
+            cand.public_key().verify(leaf.signature, leaf.tbs_certificate_bytes,
+                                     padding.PKCS1v15(), leaf.signature_hash_algorithm)
+            return cand
+        except Exception:  # noqa: BLE001 -- wrong key, bad signature, odd algorithm
+            continue
+    return None
+
+
+def _fingerprint(pem: str) -> str:
+    """SHA-256 of a certificate, grouped, for an operator to compare by eye."""
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes
+        d = x509.load_pem_x509_certificate(pem.encode()).fingerprint(hashes.SHA256()).hex()
+        return ":".join(d[i:i + 2] for i in range(0, len(d), 2)).upper()
+    except Exception:  # noqa: BLE001
+        return "unreadable"
+
+
+def _same_pki(pinned_pem: str, served_pem: str, anchor_pem: str) -> bool:
+    """Is what is being served the SAME Controller we already trust?
+
+    Only three things make that true, and each is a signature, not a name:
+
+      * the anchor IS what we pinned -- nothing changed;
+      * the anchor SIGNED what we pinned -- we had the leaf, this is its CA, so
+        the trust we already hold is being replaced by the thing that issued it.
+        That is the upgrade the local CA exists to make possible;
+      * what we pinned SIGNED the served leaf -- we already hold the CA and it
+        reissued a leaf, which is exactly what pinning a CA is for.
+
+    Anything else is a different identity. It may be a legitimate change, but it
+    is not one this code can tell from an interception, so it is the operator's
+    to make."""
+    if pinned_pem.strip() and pinned_pem.strip() == anchor_pem.strip():
+        return True
+    if _signed_by(anchor_pem.encode(), pinned_pem) is not None:
+        return True
+    if _signed_by(pinned_pem.encode(), served_pem) is not None:
+        return True
+    return False
+
+
+def _trust_anchor(base_url: str, leaf_pem: str) -> str:
+    """What to PIN for this Controller: the CA that issued the served leaf, or
+    the leaf itself when it is self-signed.
+
+    PINNING THE LEAF IS NOT PINNING AN ANCHOR. Trust-on-first-use stored the
+    certificate it was served and handed it to requests as the CA bundle. That
+    is only a trust anchor when the certificate signed itself. Once the
+    Controller began issuing leaves from a local CA, the stored pin could never
+    verify anything -- the operator saw
+
+        certificate verify failed: unable to get local issuer certificate
+
+    and re-pinning produced the identical failure, because what it re-pinned was
+    the same unverifiable leaf.
+
+    Pinning the CA is also the point of the CA: a reissued leaf no longer
+    strands anyone, which pinning a leaf would undo at every rotation.
+
+    The bundle is fetched over a connection NOTHING has verified -- the same
+    trust-on-first-use assumption as fetching the leaf -- so it is only accepted
+    when it contains a certificate that actually signed the leaf we were just
+    served. Failing that, the leaf is returned unchanged and the caller's own
+    error reporting says what went wrong, rather than this pinning something it
+    could not check."""
+    # NOTHING TO LOOK UP. A certificate that is its own issuer already IS the
+    # anchor, and one that will not parse can never be matched against a bundle
+    # -- in both cases the fetch below could only cost a round trip and tell us
+    # nothing, so it is not made.
+    try:
+        from cryptography import x509
+        leaf = x509.load_pem_x509_certificate(leaf_pem.encode())
+    except Exception:  # noqa: BLE001
+        return leaf_pem
+    if leaf.subject == leaf.issuer:
+        return leaf_pem
+    try:
+        # NO CREDENTIAL ON THIS HOP. The fetch cannot be verified -- trust is
+        # what it is for -- so anything sent with it is sent to whoever is
+        # actually there. The route is public precisely so none is needed, and
+        # the signature check below is what makes the answer safe to use.
+        resp = _do_request("GET", base_url.rstrip("/") + _TRUST_BUNDLE_PATH,
+                           verify=False, timeout=15)
+    except Exception:  # noqa: BLE001 -- older Controller, or no route to it
+        return leaf_pem
+    if resp.status_code != 200 or not resp.content:
+        return leaf_pem
+    ca = _signed_by(resp.content, leaf_pem)
+    if ca is None:
+        return leaf_pem
+    from cryptography.hazmat.primitives import serialization
+    return ca.public_bytes(serialization.Encoding.PEM).decode()
+
+
+def _with_tofu(base_url: str, attempt, pinned_pem: str = ""):
+    """Run `attempt(verify)`, handling a TLS failure the ONE way.
+
+    Returns (result, pem) where pem is the certificate newly pinned, or "" if
+    nothing was re-pinned.
+
+    Two call sites needed this -- the request path and the username/password
+    attach -- and each had its own copy. Both copies had the same two defects,
+    which is what a second copy is for: the retry inside the handler escaped
+    uncaught, and a NAME mismatch was re-pinned at even though re-pinning cannot
+    fix a name. One of them is the attach path, so the failure arrived exactly
+    when an operator was trying to reconnect after it broke.
+    """
+    try:
+        return attempt(None), ""
+    except requests.exceptions.SSLError as first:
+        why = _name_mismatch(first)
+        if why:
+            # RE-PINNING CANNOT FIX A NAME. requests verifies the hostname
+            # against the certificate whatever CA bundle it is handed, so the
+            # re-pin would discard the pin and fail identically. This is the
+            # failure that cost days once: the first certificate's SAN omitted
+            # the compose alias `controller`, and "certificate is not valid for
+            # 'controller'" went unfound because every probe used `curl -k`,
+            # which skips precisely this check.
+            raise ControllerError(
+                f"The Controller's certificate is not valid for the address used "
+                f"to reach it ({urlparse(base_url).hostname}) -- {why} Re-pinning "
+                f"cannot fix a name: the certificate has to be reissued to cover "
+                f"it. Run `sysiblectl certs --fix` on the Controller host."
+            ) from first
+        # Otherwise the pin no longer matches what is served. Whether that is
+        # allowed to re-pin depends entirely on whether we had a pin at all.
+        served = _fetch_server_cert(base_url)
+        pem = _trust_anchor(base_url, served)
+        # A PIN, ONCE ESTABLISHED, IS ENFORCED.
+        #
+        # This used to re-pin on ANY verification failure, which is not
+        # trust-on-first-use -- it is trust-on-every-failure. Presenting a
+        # certificate Connect cannot verify is something an interceptor does by
+        # existing, and the answer was to fetch that certificate and trust it.
+        # The pin protected nothing it was there to protect.
+        #
+        # So: no pin yet means the operator is establishing trust right now
+        # (connecting, or reconnecting, both of which start from an empty pin),
+        # and that is the one moment trust-on-first-use is for. With a pin in
+        # hand, only a provable continuation of the same PKI is accepted --
+        # see _same_pki. Everything else stops here and says so.
+        if pinned_pem and not _same_pki(pinned_pem, served, pem):
+            raise ControllerError(
+                "The Controller at %s is presenting a different identity than the "
+                "one this connection trusts, and nothing links the two. That is "
+                "what an interception looks like; it is also what a Controller "
+                "rebuilt from scratch looks like. Connect will not decide which. "
+                "If you changed it, reconnect to this Controller to trust the new "
+                "one deliberately -- its certificate is %s."
+                % (urlparse(base_url).hostname, _fingerprint(pem))) from first
+        try:
+            return attempt(_ca_path(pem)), pem
+        except requests.exceptions.SSLError as second:
+            # THIS USED TO ESCAPE UNCAUGHT at both call sites. A sibling
+            # `except RequestException` does not catch what is raised inside
+            # another handler -- verified, not assumed -- so a raw SSLError went
+            # past every caller's error handling and reached the screen as a
+            # failure with no reason on it.
+            why2 = _name_mismatch(second)
+            raise ControllerError(
+                f"The Controller's TLS certificate could not be verified even "
+                f"after re-pinning the one it is serving"
+                + (f" -- {why2}" if why2 else f": {second}")) from second
+        except requests.exceptions.RequestException as second:
+            raise ControllerError(
+                f"could not reach the Controller at {base_url} after re-pinning "
+                f"its certificate: {second}") from second
+    except requests.exceptions.RequestException as e:
+        raise ControllerError(f"could not reach the Controller at {base_url}: {e}")
+
+
 # ------------------------------------------------------------- HTTP transport
 def _request(cfg: dict, method: str, path: str, *, json_body=None, timeout=20, identity=None):
     """One Controller API call; trust-on-first-use the self-signed cert on a verify
@@ -533,17 +778,17 @@ def _request(cfg: dict, method: str, path: str, *, json_body=None, timeout=20, i
         # Controller falls back to the tokenless root path.
         if cfg.get("admin_token"):
             headers["X-Sysible-Admin-Token"] = cfg["admin_token"]
-    verify = _ca_path(cfg.get("tls_cert", "")) or True
-    try:
+    pinned = _ca_path(cfg.get("tls_cert", "")) or True
+
+    def _attempt(verify):
         return _do_request(method, url, headers=headers, json_body=json_body,
-                           verify=verify, timeout=timeout)
-    except requests.exceptions.SSLError:
-        pem = _fetch_server_cert(cfg["base_url"])
+                           verify=(pinned if verify is None else verify),
+                           timeout=timeout)
+
+    result, pem = _with_tofu(cfg["base_url"], _attempt, cfg.get("tls_cert", ""))
+    if pem:
         cfg["tls_cert"] = pem
-        return _do_request(method, url, headers=headers, json_body=json_body,
-                           verify=_ca_path(pem), timeout=timeout)
-    except requests.exceptions.RequestException as e:
-        raise ControllerError(f"could not reach the Controller at {cfg['base_url']}: {e}")
+    return result
 
 
 def connect(base_url: str, api_key: str) -> dict:
@@ -564,24 +809,77 @@ def connect(base_url: str, api_key: str) -> dict:
 
 
 # --------------------------------------------------------------- fleet + sync
-def _fleet(cfg: dict) -> tuple[dict, list]:
+def _fleet(cfg: dict) -> tuple[dict, list, list, bool]:
+    """(ssh_hosts, agents, notes, complete). `notes` is why a half-empty fleet is
+    half empty; `complete` is whether BOTH lists were read in full.
+
+    `complete` exists because of what sync() now does with the answer. It removes
+    hosts the Controller no longer has -- and the failure recorded below is
+    precisely the one that must never trigger that: /agents returning 401, or a
+    body in the wrong shape, yields `agents = []` without raising. Pruning on
+    that reading would delete every agent host from Connect because the
+    Controller briefly refused to list them.
+
+    An absence of evidence is not evidence of absence, so it is reported rather
+    than inferred: a caller that is about to DELETE on the strength of this must
+    check it.
+
+    REPORTED as "the hosts were registered and show up in controller but they
+    aren't in connect", and then, after a sync, "connect still isn't showing the
+    hosts". There was no way to answer either from the screen.
+
+    /remote/hosts raised on a bad status; /agents did not -- a 401, a 403, a 502
+    from the gateway, anything, all collapsed into `agents = []` and the sync
+    reported a cheerful "Synced 0 host(s) (0 agent, 0 SSH)". On a fleet whose
+    hosts are ALL enrolled agents, that is the whole import failing silently and
+    saying it succeeded.
+
+    Still not raised: an agent list that cannot be read is not a reason to throw
+    away the SSH hosts that were read. But it is now carried out and shown.
+    """
+    notes = []
     r = _request(cfg, "GET", "/remote/hosts")
     if r.status_code != 200:
-        raise ControllerError(f"Could not list Controller hosts (HTTP {r.status_code}).")
+        # 401/403 here is almost always the stored key, not the Controller: Connect
+        # keeps its own copy from when it was attached and never re-exchanges it, so
+        # a Controller whose data volume was recreated mints a new machine key and
+        # Connect is left holding one that no longer exists. Nothing self-heals, and
+        # "Could not list Controller hosts (HTTP 401)" told nobody that reconnecting
+        # is the fix.
+        extra = ("" if r.status_code not in (401, 403) else
+                 " The Controller rejected the key Connect saved when it was"
+                 " attached — disconnect and reconnect the Controller to exchange"
+                 " a current one.")
+        raise ControllerError(
+            f"Could not list Controller hosts (HTTP {r.status_code}).{extra}")
+    ssh_ok = True
     try:
         ssh_hosts = r.json()
     except ValueError:
-        ssh_hosts = {}
+        ssh_hosts, ssh_ok = {}, False
     if not isinstance(ssh_hosts, dict):
-        ssh_hosts = {}
+        # A 200 carrying something that is not a host map is not an empty fleet.
+        ssh_hosts, ssh_ok = {}, False
     agents = []
+    agents_ok = False
     ra = _request(cfg, "GET", "/agents")
     if ra.status_code == 200:
         try:
             agents = ra.json().get("agents", []) or []
-        except ValueError:
-            agents = []
-    return ssh_hosts, agents
+            agents_ok = True
+        except (ValueError, AttributeError):
+            # AttributeError too: a bare list where a {"agents": [...]} was
+            # expected would otherwise escape as a 500 with no explanation.
+            notes.append("The Controller's agent list was not in a shape Connect "
+                         "could read, so enrolled hosts were not imported.")
+    else:
+        why = (" The saved Controller credential is no longer accepted — "
+               "disconnect and reconnect the Controller."
+               if ra.status_code in (401, 403) else "")
+        notes.append(f"The Controller refused the agent list (HTTP "
+                     f"{ra.status_code}), so no enrolled host could be "
+                     f"imported.{why}")
+    return ssh_hosts, agents, notes, (ssh_ok and agents_ok)
 
 
 def sync() -> dict:
@@ -591,7 +889,7 @@ def sync() -> dict:
     cfg = _load()
     if not cfg.get("base_url"):
         raise ControllerError("No Controller connected.")
-    ssh_hosts, agents = _fleet(cfg)
+    ssh_hosts, agents, notes, complete = _fleet(cfg)
     if not cfg.get("sso"):
         _save(cfg)   # persist a cert refreshed by TOFU during the calls
     # (In SSO auto-attach mode we don't persist — the env stays authoritative for the
@@ -638,7 +936,51 @@ def sync() -> dict:
         _imp(str(a.get("hostname", "")), str(a.get("ip", "")), "root", 22,
              str(a.get("environment", "")), "agent", online=online, last_seen=last_seen)
 
-    return {"imported": imported, "skipped": skipped,
+    # A MIRROR THAT NEVER REMOVES IS NOT A MIRROR. This import was additive, so a
+    # host disenrolled on the Controller -- by a SLEP destroy, by a Decom step, by
+    # someone deleting it there -- stayed in Connect's list for ever, offering a
+    # terminal to a machine that no longer exists.
+    #
+    # Only hosts this sync IMPORTED are eligible: a host somebody added to Connect
+    # by hand is theirs, carries its own credentials, and the Controller has no
+    # opinion about it.
+    #
+    # And only when the fleet was read IN FULL. /agents answering 401 yields an
+    # empty agent list without raising -- see _fleet -- and pruning on that would
+    # empty Connect because the Controller refused one call once.
+    removed = 0
+    if complete:
+        # The same rule the import uses, so the two cannot disagree: a REVOKED
+        # agent is not a usable host and is not imported -- so one revoked after
+        # it was imported must not be kept alive here either, or Connect goes on
+        # offering a terminal it would refuse to create today.
+        live = {str(n).strip() for n in ssh_hosts}
+        live |= {str((a or {}).get("hostname", "")).strip()
+                 for a in agents if not (a or {}).get("revoked")}
+        for h in host_store.list_hosts():
+            if str(h.get("source") or "") != "controller":
+                continue
+            nm = str(h.get("name") or "").strip()
+            if nm and nm not in live and host_store.delete_host(nm):
+                removed += 1
+        if removed:
+            notes.append(f"{removed} host(s) are no longer on the Controller and were "
+                         "removed from Connect — a disenrolled machine cannot be "
+                         "reached, so a terminal to it is an offer that cannot be kept.")
+    elif host_store.list_hosts():
+        notes.append("Connect could not read the Controller's whole fleet, so nothing "
+                     "was removed from this list. A host shown here may already be "
+                     "gone from the Controller.")
+
+    if skipped:
+        notes.append(f"{skipped} host(s) were skipped because the Controller gave "
+                     "a name Connect cannot use.")
+    if not imported and not notes:
+        # Everything worked and there was nothing there -- which is its own
+        # answer, and a different one from "the import failed".
+        notes.append("The Controller reported no hosts to import. Enrol a host on "
+                     "the Controller first, then sync again.")
+    return {"imported": imported, "skipped": skipped, "removed": removed, "notes": notes,
             "ssh_hosts": len(ssh_hosts), "agents": len(agents),
             "online": online_n, "offline": offline_n,
             "controller": cfg["base_url"]}

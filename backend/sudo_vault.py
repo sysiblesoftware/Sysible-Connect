@@ -28,6 +28,8 @@ the entries are unrecoverable — by design; re-enter them.
 """
 from __future__ import annotations
 
+import re
+
 import json
 import os
 import time
@@ -89,6 +91,11 @@ def _prune(data: dict) -> dict:
             if isinstance(e, dict) and float(e.get("expires") or 0) > now}
 
 
+# secrets.NAME / vault.NAME -- SLEP's spelling for 'look this up in the store'.
+# Matched here so Connect refuses it rather than typing it at a sudo prompt.
+_SECRET_REF = re.compile(r'^(secrets|vault)\.[A-Za-z0-9_.-]+\Z', re.I)
+
+
 def set_password(user: str, password: str) -> dict:
     """Store this operator's sudo password. Returns the public status."""
     user = (user or "").strip()
@@ -96,6 +103,20 @@ def set_password(user: str, password: str) -> dict:
         raise ValueError("No operator identity.")
     if not password:
         raise ValueError("A password is required.")
+    # A REFERENCE IS NOT A PASSWORD, and storing one is a silent failure.
+    #
+    # Reported as "the password is calling the secret. It\'s not working in
+    # connect", with a terminal showing three rounds of "Sorry, try again".
+    # SLEP resolves secrets.NAME when it runs a playbook; Connect has no access
+    # to SLEP\'s Secrets store and never has -- this vault holds a literal,
+    # encrypted with Connect\'s own key. So `secrets.deploy_password` typed here
+    # was stored verbatim and those 23 characters were typed at the sudo prompt.
+    # sudo said the only thing it can say, and nothing anywhere said why.
+    if _SECRET_REF.match(password.strip()):
+        raise ValueError(
+            "That is the name of a secret, not a password. Connect keeps its own "
+            "sudo password and cannot read SLEP's Secrets, so this would be sent "
+            "to the sudo prompt as literal text. Paste the password itself here.")
     data = _prune(_read())
     expires = time.time() + TTL_SECONDS
     data[user] = {"secret": encrypt(password), "expires": expires}

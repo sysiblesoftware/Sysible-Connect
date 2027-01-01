@@ -18,7 +18,12 @@ export async function api(path, opts = {}) {
   if (!res.ok) {
     let detail
     try { detail = (await res.json()).detail } catch { /* non-JSON error */ }
-    const err = new Error(detail || res.statusText)
+    // NEVER an empty message. res.statusText is the EMPTY STRING over HTTP/2, so
+    // an error with no JSON `detail` -- an unhandled 500, a gateway error --
+    // produced new Error('') and every caller fell back to its own generic text.
+    // That is what left "The Controller sync failed." as the only thing on screen
+    // while the real fault went unnamed for three rounds.
+    const err = new Error(detail || res.statusText || `HTTP ${res.status}`)
     err.status = res.status
     throw err
   }

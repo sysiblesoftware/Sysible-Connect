@@ -59,13 +59,22 @@ def _stub_controller_dns(monkeypatch):
     import socket as _socket
     import backend.controller as controller
 
-    def _fake_getaddrinfo(host, *a, **k):
+    def _fake_getaddrinfo(host, port=0, *a, **k):
         try:
             ipaddress.ip_address(host)
             addr = host
         except ValueError:
             addr = "203.0.113.10"   # TEST-NET-3 (RFC 5737): public, not blocked
-        return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", (addr, 0))]
+        # THE PORT COMES BACK. This returned (addr, 0) and dropped the caller's
+        # port, which is fine while nothing actually connects -- and urllib3
+        # dials the sockaddr it is handed, so the first test to stand up a real
+        # server and sync against it connected to port 0 and read "Connection
+        # refused" from a server that was listening the whole time.
+        try:
+            port = int(port or 0)
+        except (TypeError, ValueError):
+            port = 0
+        return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", (addr, port))]
 
     monkeypatch.setattr(controller.socket, "getaddrinfo", _fake_getaddrinfo)
     yield
